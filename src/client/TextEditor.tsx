@@ -12,12 +12,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import clsx from 'clsx'
-import { EditorState } from '@codemirror/state'
-import { EditorView as CodeMirrorView, keymap, lineNumbers } from '@codemirror/view'
+import { EditorState, StateEffect, StateField, type Range } from '@codemirror/state'
+import { EditorView as CodeMirrorView, keymap, lineNumbers, Decoration, type DecorationSet } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { IconCheckOutline16, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { api, htmlUrl } from './api.ts'
 import { languageForPath } from './lang.ts'
+import { collectFindMatches, type FindMatch } from './find-in-file.ts'
 import { cmSurfaceTheme, CmThemeCompartment } from './cm-themes.ts'
 import { isDarkScheme, subscribeColorScheme } from './theme.ts'
 import { SandboxStatusBar } from './SandboxStatusBar.tsx'
@@ -46,6 +47,49 @@ interface SelectionPopup {
  */
 export const HTML_IFRAME_SANDBOX = 'allow-scripts allow-popups allow-downloads allow-modals'
 
+
+// ==== 文件内查找（find-in-file）：匹配逻辑见 find-in-file.ts，此处只做装饰与交互（无新增依赖） ====
+interface FindState {
+  query: string
+  caseSensitive: boolean
+  matches: FindMatch[]
+  deco: DecorationSet
+}
+
+const findQueryEffect = StateEffect.define<{ query: string; caseSensitive: boolean }>()
+
+function findBuildDeco(matches: FindMatch[], state: EditorState): DecorationSet {
+  const sel = state.selection.main
+  let cur = -1
+  for (let i = 0; i < matches.length; i++) {
+    if (sel.from >= matches[i].from && sel.to <= matches[i].to) { cur = i; break }
+  }
+  const builders: Range<Decoration>[] = []
+  matches.forEach((m, i) => {
+    builders.push(Decoration.mark({
+      attributes: { style: i === cur ? 'background: rgba(250,173,20,.55);outline:1px solid rgba(250,173,20,.9)' : 'background: rgba(250,173,20,.28)' },
+    }).range(m.from, m.to))
+  })
+  return Decoration.set(builders, true)
+}
+
+const findField = StateField.define<FindState>({
+  create() { return { query: '', caseSensitive: false, matches: [], deco: Decoration.none } },
+  update(v, tr) {
+    let { query, caseSensitive } = v
+    for (const e of tr.effects) {
+      if (e.is(findQueryEffect)) { query = e.value.query; caseSensitive = !!e.value.caseSensitive }
+    }
+    if (tr.docChanged || query !== v.query || caseSensitive !== v.caseSensitive) {
+      const matches = collectFindMatches(tr.state.doc.toString(), query, caseSensitive)
+      return { query, caseSensitive, matches, deco: findBuildDeco(matches, tr.state) }
+    }
+    if (tr.selection) return { query, caseSensitive, matches: v.matches, deco: findBuildDeco(v.matches, tr.state) }
+    return v
+  },
+  provide: (f) => CodeMirrorView.decorations.from(f, (v) => v.deco),
+})
+
 export function TextEditor(props: FileViewerProps) {
   const { ctx, scope, path, viewerId, content, truncated } = props
   const [mode, setMode] = useState<ViewMode>('preview')
@@ -66,6 +110,66 @@ export function TextEditor(props: FileViewerProps) {
   const popupRef = useRef<SelectionPopup | null>(null)
   /** The markdown preview container (selection-containment + line lookup). */
   const mdRef = useRef<HTMLDivElement>(null)
+  /** 文件内查找状态与处理 */
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findCase, setFindCase] = useState(false)
+  const [findInfo, setFindInfo] = useState({ index: -1, total: 0 })
+  const findInputRef = useRef<HTMLInputElement | null>(null)
+  const findOpenRef = useRef(false)
+  const findQueryRef = useRef('')
+  const findCaseRef = useRef(false)
+
+  const openFind = (): void => {
+    setFindOpen(true)
+    findOpenRef.current = true
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }
+  const closeFind = (): void => {
+    setFindOpen(false)
+    findOpenRef.current = false
+    const view = viewRef.current
+    if (view !== null) view.dispatch({ effects: findQueryEffect.of({ query: '', caseSensitive: false }) })
+  }
+  const onFindQueryInput = (value: string): void => {
+    findQueryRef.current = value
+    setFindQuery(value)
+    const view = viewRef.current
+    if (view !== null) view.dispatch({ effects: findQueryEffect.of({ query: value, caseSensitive: findCaseRef.current }) })
+  }
+  const toggleFindCase = (): void => {
+    const next = !findCaseRef.current
+    findCaseRef.current = next
+    setFindCase(next)
+    const view = viewRef.current
+    if (view !== null) view.dispatch({ effects: findQueryEffect.of({ query: findQueryRef.current, caseSensitive: next }) })
+  }
+  const findGo = (dir: number): void => {
+    const view = viewRef.current
+    if (view === null) return
+    const f = view.state.field(findField)
+    if (f.matches.length === 0) return
+    const sel = view.state.selection.main
+    let cur = -1
+    for (let i = 0; i < f.matches.length; i++) {
+      if (sel.from >= f.matches[i].from && sel.to <= f.matches[i].to) { cur = i; break }
+    }
+    const next = cur === -1 ? (dir > 0 ? 0 : f.matches.length - 1) : (cur + dir + f.matches.length) % f.matches.length
+    const m = f.matches[next]
+    view.dispatch({
+      selection: { anchor: m.from, head: m.to },
+      effects: CodeMirrorView.scrollIntoView(m.from, { y: 'center' }),
+    })
+    view.focus()
+  }
+  const onFindKeyDown = (e: { key: string; shiftKey: boolean; preventDefault: () => void }): void => {
+    if (e.key === 'Enter') { e.preventDefault(); findGo(e.shiftKey ? -1 : 1) }
+    else if (e.key === 'Escape') { e.preventDefault(); closeFind() }
+  }
+
 
   const hidePopup = (): void => {
     popupRef.current = null
@@ -125,6 +229,7 @@ export function TextEditor(props: FileViewerProps) {
         CodeMirrorView.contentAttributes.of({ spellcheck: 'false' }),
         cmSurfaceTheme,
         themeComp.of(dark),
+        findField,
         ...(language !== null ? [language] : []),
         CodeMirrorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -132,12 +237,30 @@ export function TextEditor(props: FileViewerProps) {
             setDirty(true)
           }
         }),
+        CodeMirrorView.updateListener.of((update) => {
+          if (!findOpenRef.current) return
+          if (!(update.docChanged || update.selectionSet || update.effects.some((e) => e.is(findQueryEffect)))) return
+          const f = update.state.field(findField)
+          const sel = update.state.selection.main
+          let cur = -1
+          for (let i = 0; i < f.matches.length; i++) {
+            if (sel.from >= f.matches[i].from && sel.to <= f.matches[i].to) { cur = i; break }
+          }
+          setFindInfo({ index: cur, total: f.matches.length })
+        }),
+
         keymap.of([
           {
             key: 'Mod-s',
             preventDefault: true,
             run: () => { save(); return true },
           },
+          {
+            key: 'Mod-f',
+            preventDefault: true,
+            run: () => { openFind(); return true },
+          },
+
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -313,6 +436,28 @@ export function TextEditor(props: FileViewerProps) {
         )}
         {saveLabel !== '' && <span className={clsx(css.editorStatus, saveState === 'failed' && css.editorStatusError)}>{saveLabel}</span>}
       </div>
+
+      {findOpen && editable && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', borderBottom: '1px solid rgba(128,128,128,.35)', background: 'rgba(128,128,128,.08)' }}>
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            placeholder="查找…"
+            style={{ flex: 1, minWidth: 0, padding: '4px 8px', borderRadius: 4, border: '1px solid rgba(128,128,128,.5)', background: 'transparent', color: 'inherit', outline: 'none', fontSize: 13 }}
+            onChange={(e) => onFindQueryInput(e.target.value)}
+            onKeyDown={onFindKeyDown}
+          />
+          <span style={{ fontSize: 12, opacity: 0.75, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', minWidth: 44, textAlign: 'center' }}>
+            {findInfo.index >= 0 ? findInfo.index + 1 : 0}/{findInfo.total}
+          </span>
+          <button type="button" title="区分大小写" onClick={toggleFindCase} style={{ background: findCase ? 'rgba(250,173,20,.4)' : 'transparent', border: '1px solid rgba(128,128,128,.5)', borderRadius: 4, color: 'inherit', padding: '2px 8px', cursor: 'pointer', fontSize: 12 }}>Aa</button>
+          <button type="button" title="上一个 (Shift+Enter)" onClick={() => findGo(-1)} style={{ background: 'transparent', border: '1px solid rgba(128,128,128,.5)', borderRadius: 4, color: 'inherit', padding: '2px 8px', cursor: 'pointer' }}>↑</button>
+          <button type="button" title="下一个 (Enter)" onClick={() => findGo(1)} style={{ background: 'transparent', border: '1px solid rgba(128,128,128,.5)', borderRadius: 4, color: 'inherit', padding: '2px 8px', cursor: 'pointer' }}>↓</button>
+          <button type="button" title="关闭 (Esc)" onClick={closeFind} style={{ background: 'transparent', border: '1px solid rgba(128,128,128,.5)', borderRadius: 4, color: 'inherit', padding: '2px 8px', cursor: 'pointer' }}>✕</button>
+        </div>
+      )}
+
       {editable && (
         <>
           {truncated === true && mode === 'edit' && <div className={css.editorBanner}>{t('truncation')}</div>}
