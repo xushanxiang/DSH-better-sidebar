@@ -1102,6 +1102,7 @@ describe('editor language mapping', () => {
     expect(languageKeyForExt('yaml')).toBe('yaml')
     expect(languageKeyForExt('sh')).toBe('shell')
     expect(languageKeyForExt('md')).toBe('md')
+    expect(languageKeyForExt('vue')).toBe('vue')
     expect(languageKeyForExt('txt')).toBeNull()
     expect(languageKeyForExt('log')).toBeNull()
     expect(languageKeyForExt('')).toBeNull()

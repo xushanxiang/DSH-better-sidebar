@@ -43,6 +43,7 @@ export function languageKeyForExt(ext: string): string | null {
     case 'md': case 'markdown': return 'md'
     case 'py': case 'pyw': return 'python'
     case 'html': case 'htm': return 'html'
+    case 'vue': return 'vue'
     case 'css': return 'css'
     case 'xml': case 'xsl': return 'xml'
     case 'yaml': case 'yml': return 'yaml'
@@ -71,6 +72,7 @@ const FACTORIES: Record<string, () => Language | LanguageSupport> = {
   md: () => markdown(),
   python: () => python(),
   html: () => html(),
+  vue: () => html(),
   css: () => css(),
   xml: () => xml(),
   yaml: () => yaml(),
